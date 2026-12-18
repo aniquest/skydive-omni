@@ -1,0 +1,34 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'studio.dive'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'studio.dive'
+        minSdk 28
+        targetSdk 36
+        versionCode 17
+        versionName '0.9.3'
+        ndk { abiFilters 'arm64-v8a', 'x86_64' }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+    packaging { jniLibs { useLegacyPackaging true } }
+}
+
+// https://repo.maven.apache.org/maven2/io/github/webrtc-sdk/android/150.7871.10/
+def rtcArchive = file('libs/android-150.7871.10.aar')
+def rtcHash = 'a7fce0bd117e52e7dcf5f89a8a706ff4b7c03fb54f496fb404a03f87b215e343'
+def verifyRtc = tasks.register('verifyWebRtc') {
+    inputs.file(rtcArchive)
+    doLast {
+        def digest = java.security.MessageDigest.getInstance('SHA-256')
+        rtcArchive.eachByte(65536) { byte[] data, int n -> digest.update(data, 0, n) }
+        if (digest.digest().encodeHex().toString() != rtcHash)
+            throw new GradleException("WebRTC AAR SHA-256 mismatch")
+    }
+}
+tasks.named('preBuild') { dependsOn verifyRtc }
+dependencies { implementation files(rtcArchive) }

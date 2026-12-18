@@ -1,0 +1,3 @@
+# Mac-side HTTPS and Colab pairing for --cloud.
+aiohttp>=3.11,<4
+cryptography>=43

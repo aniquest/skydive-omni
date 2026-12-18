@@ -1,0 +1,98 @@
+{
+  "model": "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+  "cuda_graph_max_bs": 4,
+  "load_seconds": 36.45,
+  "allocated_gib": 68.1,
+  "peak_vram_gib": 68.1,
+  "audio_200ms_p50_ms": 121.03,
+  "audio_200ms_p95_ms": 122.99,
+  "audio_400ms_p50_ms": 119.52,
+  "audio_400ms_p95_ms": 123.93,
+  "vision_prefill_p50_ms": 133.98,
+  "vision_prefill_p95_ms": 136.33,
+  "action_decode_p50_ms": 220.06,
+  "action_decode_p95_ms": 224.1,
+  "action_decode_avg_tokens": 9,
+  "av_probe_output": "[\"Tap\", 478, 519]",
+  "screenspot_android": {
+    "evaluated": 50,
+    "strict_hits": 47,
+    "strict_acc": 0.94,
+    "p50_ms": 246.8,
+    "p95_ms": 254.4,
+    "total_mobile_rows": 501,
+    "android_filtered_rows": 211,
+    "sample_preds": [
+      {
+        "instruction": "set focus time to 60 mins",
+        "pred": [
+          0.387,
+          0.752
+        ],
+        "bbox_norm": [
+          0.2852,
+          0.7137,
+          0.4852,
+          0.8021
+        ],
+        "hit": true
+      },
+      {
+        "instruction": "turn on focus mode",
+        "pred": [
+          0.499,
+          0.912
+        ],
+        "bbox_norm": [
+          0.0741,
+          0.8846,
+          0.9324,
+          0.9592
+        ],
+        "hit": true
+      },
+      {
+        "instruction": "customize focus time",
+        "pred": [
+          0.832,
+          0.752
+        ],
+        "bbox_norm": [
+          0.737,
+          0.71,
+          0.963,
+          0.8033
+        ],
+        "hit": true
+      },
+      {
+        "instruction": "check tuesday data details",
+        "pred": [
+          0.214,
+          0.437
+        ],
+        "bbox_norm": [
+          0.1796,
+          0.3679,
+          0.2741,
+          0.5542
+        ],
+        "hit": true
+      },
+      {
+        "instruction": "display data by week",
+        "pred": [
+          0.704,
+          0.197
+        ],
+        "bbox_norm": [
+          0.4852,
+          0.1608,
+          0.9481,
+          0.2338
+        ],
+        "hit": true
+      }
+    ]
+  }
+}

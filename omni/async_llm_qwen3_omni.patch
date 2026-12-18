@@ -1,0 +1,785 @@
+diff --git a/python/minisgl/core.py b/python/minisgl/core.py
+index c113c0b..db73e85 100644
+--- a/python/minisgl/core.py
++++ b/python/minisgl/core.py
+@@ -107,6 +107,11 @@ class Batch:
+     # Dense [token_rows, hidden] image buffer, masked by mm_token_type_ids.
+     # The default compact image-row format is unchanged.
+     image_embeds_token_aligned: bool = field(default=False, init=False)
++    # Qwen3-Omni audio & deepstack extensions
++    input_features: "torch.Tensor | None" = field(default=None, init=False)
++    audio_feature_lens: "torch.Tensor | None" = field(default=None, init=False)
++    audio_embeds: "torch.Tensor | None" = field(default=None, init=False)
++    deepstack_visual_embeds: "list[torch.Tensor] | None" = field(default=None, init=False)
+     mrope_span_override: int | None = field(default=None, init=False)
+     mrope_positions: "torch.Tensor | None" = field(default=None, init=False)
+ 
+diff --git a/python/minisgl/layers/attention.py b/python/minisgl/layers/attention.py
+index f8d50b3..69112e5 100644
+--- a/python/minisgl/layers/attention.py
++++ b/python/minisgl/layers/attention.py
+@@ -25,6 +25,7 @@ class AttentionLayer(StateLessOP):
+         rotary_config: RotaryConfig,
+         q_norm: RMSNorm | None = None,
+         k_norm: RMSNorm | None = None,
++        mrope_section: tuple[int, ...] | None = None,
+     ):
+         assert num_qo_heads % num_kv_heads == 0
+         self.layer_id = layer_id
+@@ -43,6 +44,29 @@ class AttentionLayer(StateLessOP):
+         )
+         self.q_norm = q_norm
+         self.k_norm = k_norm
++        self._mrope_section = mrope_section
++        self._rope_base = rotary_config.base
++        self._mrope_inv_freq = None
++
++    def _apply_mrope(self, x: torch.Tensor, mrope_positions: torch.Tensor) -> torch.Tensor:
++        if self._mrope_inv_freq is None:
++            self._mrope_inv_freq = 1.0 / (
++                self._rope_base
++                ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=x.device) / self.head_dim)
++            )
++        p = mrope_positions.to(x.device).float()  # (3, T)
++        freqs3 = p[:, :, None] * self._mrope_inv_freq[None, None, :]  # (3, T, hd/2)
++        freqs = freqs3[0].clone()
++        for dim, offset in ((1, 1), (2, 2)):
++            length = self._mrope_section[dim] * 3
++            idx = slice(offset, length, 3)
++            freqs[..., idx] = freqs3[dim][..., idx]
++        emb = torch.cat((freqs, freqs), dim=-1)
++        cos = emb.cos().to(x.dtype)[:, None, :]
++        sin = emb.sin().to(x.dtype)[:, None, :]
++        x1 = x[..., : self.head_dim // 2]
++        x2 = x[..., self.head_dim // 2 :]
++        return x * cos + torch.cat((-x2, x1), dim=-1) * sin
+ 
+     def forward(self, qkv: torch.Tensor) -> torch.Tensor:
+         ctx = get_global_ctx()
+@@ -58,7 +82,14 @@ class AttentionLayer(StateLessOP):
+         if sc_op is not None:
+             o = sc_op.forward(q, k, v, self.layer_id, ctx.batch)
+             return o.view(-1, self.qo_attn_dim)
+-        q, k = self.rotary.forward(ctx.batch.positions, q, k)
+-        q = q.view(-1, self.num_qo_heads, self.head_dim)
++        mrope_pos = getattr(ctx.batch, "mrope_positions", None)
++        if mrope_pos is not None and self._mrope_section is not None:
++            q_3d = self._apply_mrope(q.view(-1, self.num_qo_heads, self.head_dim), mrope_pos)
++            k_3d = self._apply_mrope(k.view(-1, self.num_kv_heads, self.head_dim), mrope_pos)
++            q = q_3d
++            k = k_3d.view(-1, self.kv_attn_dim)
++        else:
++            q, k = self.rotary.forward(ctx.batch.positions, q, k)
++            q = q.view(-1, self.num_qo_heads, self.head_dim)
+         o = ctx.attn_backend.forward(q, k, v, self.layer_id, ctx.batch)
+         return o.view(-1, self.qo_attn_dim)
+diff --git a/python/minisgl/llm/async_llm.py b/python/minisgl/llm/async_llm.py
+index 2873484..b304cb2 100644
+--- a/python/minisgl/llm/async_llm.py
++++ b/python/minisgl/llm/async_llm.py
+@@ -149,17 +149,18 @@ class AsyncLLM:
+         pixel_values: Optional[torch.Tensor] = None,
+         image_grid_thw: Optional[torch.Tensor] = None,
+         mm_token_type_ids: Optional[torch.Tensor] = None,
++        input_features: Optional[torch.Tensor] = None,
++        audio_feature_lens: Optional[torch.Tensor] = None,
+         cache_view: Optional[CacheView] = None,
+         write_to: Optional[CacheBlock] = None,
+         return_logits: bool = False,
+     ) -> CausalLMOutput:
+-        """Prefill a block (created here unless *into* is given) with
+-        *input_ids*, attending to *context*; returns the block, plus the
+-        last-token logits when *return_logits* is set.  A non-empty *into* is
+-        extended: the tokens are appended to what it already holds and attend to
+-        it causally.  Pass ``pixel_values`` / ``image_grid_thw`` for a multimodal (image) block."""
++        """Prefill a block (created here unless *write_to* is given) with *input_ids*."""
+         self._ensure_loop()
+-        assert (pixel_values is None) == (image_grid_thw is None) == (mm_token_type_ids is None), "pass all or none"
++        assert (pixel_values is None) == (image_grid_thw is None), "pass pixel_values and image_grid_thw together"
++        assert (input_features is None) == (audio_feature_lens is None), "pass input_features and audio_feature_lens together"
++        has_mm = pixel_values is not None or input_features is not None
++        assert has_mm == (mm_token_type_ids is not None), "pass mm_token_type_ids iff multimodal inputs are passed"
+         block = write_to if write_to is not None else self.async_engine.create_block()
+         future = self.async_engine.submit_prefill(
+             torch.as_tensor(input_ids).flatten(),
+@@ -169,6 +170,8 @@ class AsyncLLM:
+             pixel_values=pixel_values,
+             image_grid_thw=image_grid_thw,
+             mm_token_type_ids=mm_token_type_ids.flatten() if mm_token_type_ids is not None else None,
++            input_features=input_features,
++            audio_feature_lens=audio_feature_lens,
+         )
+         self._work_event.set()
+         logits = await future
+@@ -186,6 +189,8 @@ class AsyncLLM:
+         pixel_values: Optional[torch.Tensor] = None,
+         image_grid_thw: Optional[torch.Tensor] = None,
+         mm_token_type_ids: Optional[torch.Tensor] = None,
++        input_features: Optional[torch.Tensor] = None,
++        audio_feature_lens: Optional[torch.Tensor] = None,
+         write_to: Optional[CacheBlock] = None,
+         attention_mask: Optional[torch.Tensor] = None,
+         return_logits: bool = True,
+@@ -227,7 +232,7 @@ class AsyncLLM:
+                 write_to = view[-1]
+ 
+         if input_ids is None:
+-            assert pixel_values is None and image_grid_thw is None and mm_token_type_ids is None, "requires input_ids"
++            assert pixel_values is None and image_grid_thw is None and mm_token_type_ids is None and input_features is None, "requires input_ids"
+             # Decode mode: the input token is the context's pending one.
+             if cache_view is None:
+                 raise ValueError("forward needs input_ids and/or cache_view")
+@@ -249,7 +254,10 @@ class AsyncLLM:
+         if input_ids.numel() == 0:
+             raise ValueError("empty input_ids")
+         assert input_ids.ndim in (0, 1, 2) and input_ids.shape[-1] == input_ids.numel()
+-        assert (pixel_values is None) == (image_grid_thw is None) == (mm_token_type_ids is None), "pass all or none"
++        assert (pixel_values is None) == (image_grid_thw is None), "pass pixel_values and image_grid_thw together"
++        assert (input_features is None) == (audio_feature_lens is None), "pass input_features and audio_feature_lens together"
++        has_mm = pixel_values is not None or input_features is not None
++        assert has_mm == (mm_token_type_ids is not None), "pass mm_token_type_ids iff multimodal inputs are passed"
+         assert mm_token_type_ids is None or mm_token_type_ids.shape == input_ids.shape
+         assert pixel_values is None or (isinstance(pixel_values, torch.Tensor) and pixel_values.ndim == 2)
+         assert image_grid_thw is None or (image_grid_thw.shape == (len(image_grid_thw), 3))
+@@ -272,7 +280,7 @@ class AsyncLLM:
+         if write_to.num_tokens > 0 and not in_view:
+             raise ValueError("cannot extend a non-empty write_to outside cache_view")
+ 
+-        if input_ids.numel() == 1 and cache_view is not None and pixel_values is None:
++        if input_ids.numel() == 1 and cache_view is not None and pixel_values is None and input_features is None:
+             step_ctx = (
+                 ctx
+                 if ctx is not None and write_to is ctx.output_block
+@@ -291,6 +299,8 @@ class AsyncLLM:
+             pixel_values=pixel_values,
+             image_grid_thw=image_grid_thw,
+             mm_token_type_ids=mm_token_type_ids,
++            input_features=input_features,
++            audio_feature_lens=audio_feature_lens,
+         )
+         self._work_event.set()
+         return CausalLMOutput(logits=await future, block=write_to)
+@@ -396,4 +406,7 @@ class AsyncLLM:
+                 self.async_engine.tick()
+             except Exception:
+                 # tick() already failed the affected futures; keep serving.
++                import sys, traceback
+                 logger.exception("async-cache tick failed")
++                traceback.print_exc(file=sys.stderr)
++                sys.stderr.flush()
+diff --git a/python/minisgl/models/config.py b/python/minisgl/models/config.py
+index 7035c2e..a2118c4 100644
+--- a/python/minisgl/models/config.py
++++ b/python/minisgl/models/config.py
+@@ -17,7 +17,7 @@ class RotaryConfig:
+ 
+ @dataclass(frozen=True)
+ class VisionConfig:
+-    """Qwen3.5 vision-tower config (ViT). Present only for the multimodal path."""
++    """Qwen3.5 / Qwen3-Omni vision-tower config (ViT). Present only for multimodal."""
+ 
+     depth: int
+     hidden_size: int
+@@ -30,6 +30,28 @@ class VisionConfig:
+     out_hidden_size: int
+     num_position_embeddings: int
+     hidden_act: str
++    deepstack_visual_indexes: tuple[int, ...] = ()
++
++
++@dataclass(frozen=True)
++class AudioConfig:
++    """Qwen3-Omni AuT audio encoder config."""
++
++    num_mel_bins: int
++    encoder_layers: int
++    encoder_attention_heads: int
++    encoder_ffn_dim: int
++    d_model: int
++    dropout: float
++    attention_dropout: float
++    activation_function: str
++    scale_embedding: bool
++    max_source_positions: int
++    n_window: int
++    output_dim: int
++    n_window_infer: int
++    conv_chunksize: int
++    downsample_hidden_size: int
+ 
+ 
+ @dataclass(frozen=True)
+@@ -61,13 +83,19 @@ class ModelConfig:
+     linear_key_head_dim: int = 0
+     linear_value_head_dim: int = 0
+     linear_conv_kernel_dim: int = 0
+-    # Multimodal (Qwen3.5 vision) extensions; None/absent for text-only models.
++    # Multimodal (Qwen3.5 vision / Qwen3-Omni audio+vision) extensions
+     mrope_section: tuple[int, ...] | None = None
+     vision_config: VisionConfig | None = None
++    audio_config: AudioConfig | None = None
+     image_token_id: int = -1
+     video_token_id: int = -1
++    audio_token_id: int = -1
+     vision_start_token_id: int = -1
+     vision_end_token_id: int = -1
++    audio_start_token_id: int = -1
++    audio_end_token_id: int = -1
++    position_id_per_seconds: int = 25
++    use_qk_norm: bool = False
+     # Serialized square FP8 blocks are indivisible when partitioning MLPs.
+     weight_block_size: int = 1
+ 
+@@ -115,10 +143,13 @@ class ModelConfig:
+ 
+     @classmethod
+     def from_hf(cls, config: PreTrainedConfig) -> ModelConfig:
+-        top = config  # original (multimodal) config, before swapping to text_config
+-        if hasattr(config, "text_config") and config.text_config is not None:
+-            config = config.text_config
++        root = config
++        top = getattr(config, "thinker_config", None) or config
++        if hasattr(top, "text_config") and top.text_config is not None:
++            config = top.text_config
+             for attr in ("architectures", "rope_parameters"):
++                if not getattr(config, attr, None) and getattr(root, attr, None):
++                    setattr(config, attr, getattr(root, attr))
+                 if not getattr(config, attr, None) and getattr(top, attr, None):
+                     setattr(config, attr, getattr(top, attr))
+ 
+@@ -141,9 +172,11 @@ class ModelConfig:
+         norm_topk_prob = getattr(
+             config, "norm_topk_prob", model_type == "qwen3_5_moe_text"
+         )
+-        architectures = getattr(config, "architectures", ["LlamaForCausalLM"])
++        architectures = getattr(config, "architectures", None) or getattr(
++            root, "architectures", ["LlamaForCausalLM"]
++        )
+ 
+-        # Rope: Qwen3.5 nests under `rope_parameters`; Llama/Qwen use a direct `rope_theta`; Mistral uses `rope_scaling`
++        # Rope: Qwen3.5 nests under `rope_parameters`; Qwen3-Omni uses `rope_scaling` + `rope_theta`
+         rope_params = getattr(config, "rope_parameters", None)
+         partial_rotary_factor = getattr(config, "partial_rotary_factor", 1.0)
+         mrope_section = None
+@@ -151,27 +184,38 @@ class ModelConfig:
+             rope_params = dict(rope_params)
+             rope_theta = rope_params.get("rope_theta")
+             partial_rotary_factor = rope_params.get("partial_rotary_factor", partial_rotary_factor)
+-            # mrope_* describe the position-id layout, not rope scaling (transformers keeps
+-            # them out of rope validation), so strip them from the scaling dict.
+             ms = rope_params.get("mrope_section", None)
+             mrope_section = tuple(ms) if ms is not None else None
+             rope_params.get("mrope_interleaved", None)
+-            # What remains is the scaling spec, e.g. {"rope_type": "yarn", "factor": 4.0, ...}.
+             rope_scaling = (
+                 rope_params if rope_params.get("rope_type", "default") != "default" else None
+             )
+         else:
+-            rope_scaling = getattr(config, "rope_scaling", None)
+-            rope_theta = getattr(config, "rope_theta", None) or rope_scaling["rope_theta"]
++            raw_scaling = getattr(config, "rope_scaling", None)
++            if raw_scaling is not None and not isinstance(raw_scaling, dict):
++                raw_scaling = raw_scaling.to_dict() if hasattr(raw_scaling, "to_dict") else vars(raw_scaling)
++            if isinstance(raw_scaling, dict):
++                raw_scaling = dict(raw_scaling)
++                ms = raw_scaling.get("mrope_section", None)
++                mrope_section = tuple(ms) if ms is not None else None
++                rope_scaling = (
++                    raw_scaling if raw_scaling.get("rope_type", "default") != "default" else None
++                )
++            else:
++                rope_scaling = None
++            rope_theta = getattr(config, "rope_theta", None) or (
++                raw_scaling.get("rope_theta") if isinstance(raw_scaling, dict) else None
++            )
+ 
+         # Hybrid linear-attention (Gated DeltaNet) layout, present only on Qwen3.5.
+         layer_types = getattr(config, "layer_types", None)
+         layer_types = tuple(layer_types) if layer_types is not None else None
+ 
+-        # Vision tower + multimodal token ids (from the top-level multimodal config).
++        # Vision tower + multimodal token ids (from the top-level / thinker config).
+         vc = getattr(top, "vision_config", None)
+         vision_config = None
+         if vc is not None:
++            ds_indexes = tuple(getattr(vc, "deepstack_visual_indexes", ()) or ())
+             vision_config = VisionConfig(
+                 depth=vc.depth,
+                 hidden_size=vc.hidden_size,
+@@ -182,8 +226,30 @@ class ModelConfig:
+                 temporal_patch_size=vc.temporal_patch_size,
+                 spatial_merge_size=vc.spatial_merge_size,
+                 out_hidden_size=vc.out_hidden_size,
+-                num_position_embeddings=vc.num_position_embeddings,
++                num_position_embeddings=getattr(vc, "num_position_embeddings", 2304),
+                 hidden_act=getattr(vc, "hidden_act", "gelu_pytorch_tanh"),
++                deepstack_visual_indexes=ds_indexes,
++            )
++
++        ac = getattr(top, "audio_config", None)
++        audio_config = None
++        if ac is not None:
++            audio_config = AudioConfig(
++                num_mel_bins=getattr(ac, "num_mel_bins", 128),
++                encoder_layers=getattr(ac, "encoder_layers", 32),
++                encoder_attention_heads=getattr(ac, "encoder_attention_heads", 20),
++                encoder_ffn_dim=getattr(ac, "encoder_ffn_dim", 5120),
++                d_model=getattr(ac, "d_model", 1280),
++                dropout=float(getattr(ac, "dropout", 0.0)),
++                attention_dropout=float(getattr(ac, "attention_dropout", 0.0)),
++                activation_function=getattr(ac, "activation_function", "gelu"),
++                scale_embedding=bool(getattr(ac, "scale_embedding", False)),
++                max_source_positions=getattr(ac, "max_source_positions", 1500),
++                n_window=getattr(ac, "n_window", 50),
++                output_dim=getattr(ac, "output_dim", config.hidden_size),
++                n_window_infer=getattr(ac, "n_window_infer", 800),
++                conv_chunksize=getattr(ac, "conv_chunksize", 500),
++                downsample_hidden_size=getattr(ac, "downsample_hidden_size", 480),
+             )
+ 
+         return cls(
+@@ -222,11 +288,17 @@ class ModelConfig:
+             linear_conv_kernel_dim=getattr(config, "linear_conv_kernel_dim", 0),
+             mrope_section=mrope_section,
+             vision_config=vision_config,
++            audio_config=audio_config,
+             image_token_id=getattr(top, "image_token_id", -1),
+             video_token_id=getattr(top, "video_token_id", -1),
++            audio_token_id=getattr(top, "audio_token_id", -1),
+             vision_start_token_id=getattr(top, "vision_start_token_id", -1),
+             vision_end_token_id=getattr(top, "vision_end_token_id", -1),
+-            weight_block_size=(getattr(top, "quantization_config", None) or {}).get(
++            audio_start_token_id=getattr(top, "audio_start_token_id", -1),
++            audio_end_token_id=getattr(top, "audio_end_token_id", -1),
++            position_id_per_seconds=getattr(top, "position_id_per_seconds", 25),
++            use_qk_norm=bool(getattr(config, "use_qk_norm", False)),
++            weight_block_size=(getattr(root, "quantization_config", None) or {}).get(
+                 "weight_block_size", [1, 1]
+             )[0],
+         )
+diff --git a/python/minisgl/models/register.py b/python/minisgl/models/register.py
+index 242adf0..dbb14c5 100644
+--- a/python/minisgl/models/register.py
++++ b/python/minisgl/models/register.py
+@@ -9,6 +9,7 @@ _MODEL_REGISTRY = {
+     "Qwen3MoeForCausalLM": (".qwen3_moe", "Qwen3MoeForCausalLM"),
+     "Qwen3_5ForConditionalGeneration": (".qwen3_5", "Qwen3_5ForCausalLM"),
+     "Qwen3_5MoeForConditionalGeneration": (".qwen3_5_moe", "Qwen3_5MoeForCausalLM"),
++    "Qwen3OmniMoeForConditionalGeneration": (".qwen3_omni_moe", "Qwen3OmniMoeForCausalLM"),
+     "MistralForCausalLM": (".mistral", "MistralForCausalLM"),
+     "Mistral3ForConditionalGeneration": (".mistral", "MistralForCausalLM"),
+ }
+diff --git a/python/minisgl/models/utils.py b/python/minisgl/models/utils.py
+index e02e719..8b5095c 100644
+--- a/python/minisgl/models/utils.py
++++ b/python/minisgl/models/utils.py
+@@ -111,6 +111,7 @@ class RopeAttn(BaseOP):
+             rotary_config=config.rotary_config,
+             q_norm=self.q_norm,
+             k_norm=self.k_norm,
++            mrope_section=config.mrope_section,
+         )
+         self.o_proj = LinearOProj(
+             head_dim * config.num_qo_heads,
+diff --git a/python/minisgl/models/weight.py b/python/minisgl/models/weight.py
+index b80cc82..6233651 100644
+--- a/python/minisgl/models/weight.py
++++ b/python/minisgl/models/weight.py
+@@ -33,7 +33,7 @@ _EXPERT_PATTERN = re.compile(r"^(?P<prefix>.+\.experts)\.(?P<idx>\d+)\.(?P<name>
+ 
+ def _shard_tensor(key: str, value: torch.Tensor, r: int, n: int, config):
+     """Extract rank r's shard from a single tensor. Returns a contiguous copy."""
+-    if n == 1 or key.startswith("model.visual."):
++    if n == 1 or key.startswith(("model.visual.", "model.audio_tower.")):
+         return value
+     if ".linear_attn." in key:
+         leaf = key.split(".linear_attn.", 1)[1]
+@@ -88,6 +88,8 @@ def _shard_tensor(key: str, value: torch.Tensor, r: int, n: int, config):
+ 
+ def _get_merge_info(key: str):
+     """If key belongs to a merge group, return (merged_key, slot, all_slots). Else None."""
++    if key.startswith(("model.visual.", "model.audio_tower.")):
++        return None
+     for suffix, (fused_suffix, slots) in _MERGE_GROUPS.items():
+         if key.count(suffix):
+             return key.replace(suffix, fused_suffix), _SLOT_NAMES[suffix], slots
+@@ -151,10 +153,21 @@ def load_weight(model_path: str, device: torch.device, *,
+     expert_buf: Dict[str, Dict[int, torch.Tensor]] = {}
+     for file in tqdm(files, desc="Loading weights", disable=not tp_info.is_primary()):
+         with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
+-            for name in f.keys():
+-                # Strip multimodal wrapper prefix, skip vision/projector weights
+-                if name.startswith(("vision_tower.", "multi_modal_projector.")):
++            for raw_name in f.keys():
++                # Strip multimodal wrapper prefix, skip talker/code2wav/vision_tower/projector weights
++                if raw_name.startswith(("talker.", "code2wav.", "vision_tower.", "multi_modal_projector.")):
+                     continue
++                name = raw_name
++                if name.startswith("thinker."):
++                    name = name.removeprefix("thinker.")
++                    if name.startswith("visual.") and not config.is_multimodal:
++                        continue
++                    if name.startswith("audio_tower.") and config.audio_config is None:
++                        continue
++                    # Checkpoint stores visual/audio directly under thinker.visual / thinker.audio_tower;
++                    # nest under model.visual / model.audio_tower so BaseOP attribute paths match.
++                    if name.startswith(("visual.", "audio_tower.")):
++                        name = "model." + name
+                 # Qwen3.5 nests the LM under `model.language_model.` (flatten to `model.`),
+                 # keeps the vision tower under `model.visual.` (loaded into the vision tower
+                 # for multimodal builds, else skipped), and an MTP head `mtp.` (always skipped).
+@@ -163,7 +176,7 @@ def load_weight(model_path: str, device: torch.device, *,
+                         continue
+                     if name.startswith("model.visual.") and not config.is_multimodal:
+                         continue
+-                raw = f.get_tensor(name)
++                raw = f.get_tensor(raw_name)
+                 if raw.dtype == torch.float8_e4m3fn and quantization != "fp8":
+                     raise ValueError(f"FP8 weight requires quantization='fp8': {name}")
+                 if config.is_hybrid:
+diff --git a/python/minisgl/scheduler/async_engine.py b/python/minisgl/scheduler/async_engine.py
+index 12a5cf4..23e1849 100644
+--- a/python/minisgl/scheduler/async_engine.py
++++ b/python/minisgl/scheduler/async_engine.py
+@@ -100,7 +100,9 @@ class PrefillRequest:
+     # Multimodal inputs produced by huggingface.transformers.Processor
+     pixel_values: Optional[torch.Tensor] = None
+     image_grid_thw: Optional[torch.Tensor] = None
+-    mm_token_type_ids: Optional[torch.tensor] = None
++    mm_token_type_ids: Optional[torch.Tensor] = None
++    input_features: Optional[torch.Tensor] = None
++    audio_feature_lens: Optional[torch.Tensor] = None
+ 
+ 
+ @dataclass
+@@ -186,11 +188,12 @@ class AsyncCacheEngine:
+         pixel_values: Optional[torch.Tensor] = None,
+         image_grid_thw: Optional[torch.Tensor] = None,
+         mm_token_type_ids: Optional[torch.Tensor] = None,
++        input_features: Optional[torch.Tensor] = None,
++        audio_feature_lens: Optional[torch.Tensor] = None,
+     ) -> Any:
+         """
+         Queue a prefill of *into*; returns a future resolved with the last-token
+-        logits ``[vocab]`` if *return_logits* else None.  Pass ``pixel_values`` /
+-        ``image_grid_thw`` for a multimodal (image) block.
++        logits ``[vocab]`` if *return_logits* else None.
+         """
+         future = self.future_factory()
+         self._prefill_queue.append(
+@@ -203,6 +206,8 @@ class AsyncCacheEngine:
+                 pixel_values=pixel_values,
+                 image_grid_thw=image_grid_thw,
+                 mm_token_type_ids=mm_token_type_ids,
++                input_features=input_features,
++                audio_feature_lens=audio_feature_lens,
+             )
+         )
+         return future
+@@ -289,6 +294,8 @@ class AsyncCacheEngine:
+                 pixel_values=req.pixel_values,
+                 image_grid_thw=req.image_grid_thw,
+                 mm_token_type_ids=req.mm_token_type_ids,
++                input_features=req.input_features,
++                audio_feature_lens=req.audio_feature_lens,
+             )
+             for req in reqs
+         ]
+diff --git a/python/minisgl/shared_cache/session.py b/python/minisgl/shared_cache/session.py
+index 134a48b..060580d 100644
+--- a/python/minisgl/shared_cache/session.py
++++ b/python/minisgl/shared_cache/session.py
+@@ -65,6 +65,10 @@ class PrefillJob:
+     mm_token_type_ids: Optional[torch.Tensor] = None
+     # Set by the chunked-prefill driver only (see ``_chunk_job``).
+     image_embeds: Optional[torch.Tensor] = None  # tower output for this chunk
++    deepstack_embeds: Optional[List[torch.Tensor]] = None
++    input_features: Optional[torch.Tensor] = None
++    audio_feature_lens: Optional[torch.Tensor] = None
++    audio_embeds: Optional[torch.Tensor] = None
+     mrope_rel: Optional[torch.Tensor] = None  # positions rel. to the block's span
+     mrope_span: Optional[int] = None  # the block's span once this chunk lands
+ 
+@@ -81,6 +85,8 @@ class PrefillPlan:
+     types: Optional[torch.Tensor] = None  # [L] int64 cpu; None for text-only
+     rel_pos: Optional[torch.Tensor] = None  # [3, L] int64 cpu
+     embeds: Optional[torch.Tensor] = None  # [n_img_tokens, hidden]
++    deepstack: Optional[List[torch.Tensor]] = None
++    audio_embeds: Optional[torch.Tensor] = None
+     base_span: int = 0  # the write block's mRoPE span before the first chunk
+ 
+ 
+@@ -102,6 +108,8 @@ def _chunk_job(job: PrefillJob, plan: PrefillPlan, start: int, stop: int) -> Pre
+     types = plan.types[start:stop]
+     n_before = int((plan.types[:start] == 1).sum())
+     n_here = int((types == 1).sum())
++    a_before = int((plan.types[:start] == 3).sum())
++    a_here = int((types == 3).sum())
+     # Image positions cycle rather than grow with token index, so a block's span is a
+     # cumulative max -- not derivable from one chunk's own positions.
+     shift = int(plan.rel_pos[:, :start].max()) + 1 if start else 0
+@@ -110,8 +118,22 @@ def _chunk_job(job: PrefillJob, plan: PrefillPlan, start: int, stop: int) -> Pre
+         input_ids=ids,
+         pixel_values=None,
+         image_grid_thw=None,
++        input_features=None,
++        audio_feature_lens=None,
+         mm_token_type_ids=types,
+-        image_embeds=plan.embeds[n_before : n_before + n_here],
++        image_embeds=(
++            plan.embeds[n_before : n_before + n_here] if plan.embeds is not None and n_here else None
++        ),
++        deepstack_embeds=(
++            [ds[n_before : n_before + n_here] for ds in plan.deepstack]
++            if plan.deepstack is not None and n_here
++            else None
++        ),
++        audio_embeds=(
++            plan.audio_embeds[a_before : a_before + a_here]
++            if plan.audio_embeds is not None and a_here
++            else None
++        ),
+         mrope_rel=plan.rel_pos[:, start:stop] - shift,
+         mrope_span=plan.base_span + int(plan.rel_pos[:, :stop].max()) + 1,
+     )
+@@ -256,8 +278,12 @@ class SharedCacheSession:
+             num_qo_heads = attn0.num_qo_heads
+             num_kv_heads = attn0.num_kv_heads
+             head_dim = attn0.head_dim
+-            sc_mrope = None
+-            sc_rope_base = None
++            sc_mrope = getattr(self._model_config, "mrope_section", None)
++            sc_rope_base = (
++                self._model_config.rotary_config.base
++                if sc_mrope is not None and self._model_config is not None
++                else None
++            )
+             self.sc_gdn = None
+ 
+         self.sc_attn = SharedCacheAttention(
+@@ -536,6 +562,8 @@ class SharedCacheSession:
+         pixel_values: Optional[torch.Tensor] = None,
+         image_grid_thw: Optional[torch.Tensor] = None,
+         mm_token_type_ids: Optional[torch.Tensor] = None,
++        input_features: Optional[torch.Tensor] = None,
++        audio_feature_lens: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+         """
+         Prefill a single ``CacheBlock`` with *input_ids* and return logits.
+@@ -588,6 +616,8 @@ class SharedCacheSession:
+             pixel_values=pixel_values,
+             image_grid_thw=image_grid_thw,
+             mm_token_type_ids=mm_token_type_ids,
++            input_features=input_features,
++            audio_feature_lens=audio_feature_lens,
+             mrope_rel=mrope_rel,
+         )
+         if self.max_prefill_rows is not None and _job_rows(job) > self.max_prefill_rows:
+@@ -639,6 +669,10 @@ class SharedCacheSession:
+             if pixel_values is not None:
+                 batch.pixel_values = pixel_values.to(self.device)
+                 batch.image_grid_thw = image_grid_thw.to(self.device)
++            if input_features is not None:
++                batch.input_features = input_features.to(self.device)
++                batch.audio_feature_lens = audio_feature_lens.to(self.device)
++            if mm_token_type_ids is not None:
+                 batch.mm_token_type_ids = mm_token_type_ids.to(self.device)
+             new_span = self._attach_mrope_positions(batch, block, seq_len, mrope_rel)
+             logits = self._forward(batch, cache_structure=[[block]], write_to=[block])
+@@ -689,6 +723,8 @@ class SharedCacheSession:
+                     pixel_values=job.pixel_values,
+                     image_grid_thw=job.image_grid_thw,
+                     mm_token_type_ids=job.mm_token_type_ids,
++                    input_features=job.input_features,
++                    audio_feature_lens=job.audio_feature_lens,
+                 )
+             ]
+         return self._prefill_batch_fused(jobs)
+@@ -721,6 +757,10 @@ class SharedCacheSession:
+         pixel_parts: List[torch.Tensor] = []
+         grid_parts: List[torch.Tensor] = []
+         embed_parts: List[torch.Tensor] = []
++        deepstack_parts: List[List[torch.Tensor]] = []
++        feat_parts: List[torch.Tensor] = []
++        feat_len_parts: List[torch.Tensor] = []
++        audio_embed_parts: List[torch.Tensor] = []
+         need_mrope = False
+ 
+         for job in jobs:
+@@ -797,9 +837,16 @@ class SharedCacheSession:
+ 
+             if job.image_embeds is not None:
+                 embed_parts.append(job.image_embeds)
++                if job.deepstack_embeds is not None:
++                    deepstack_parts.append(job.deepstack_embeds)
+             elif job.pixel_values is not None:
+                 pixel_parts.append(job.pixel_values.to(self.device))
+                 grid_parts.append(job.image_grid_thw.to(self.device))
++            if job.audio_embeds is not None:
++                audio_embed_parts.append(job.audio_embeds)
++            elif job.input_features is not None:
++                feat_parts.append(job.input_features.to(self.device))
++                feat_len_parts.append(job.audio_feature_lens.to(self.device))
+             if job.mm_token_type_ids is not None:
+                 # Normalized to int64: a text-only request contributes a zero
+                 # filler and the whole batch's type ids must concatenate.
+@@ -832,16 +879,24 @@ class SharedCacheSession:
+         batch.attn_metadata = self.sc_attn.prepare_prefill_batch(specs, graph_buffers)
+         if need_mrope:
+             batch.mrope_positions = torch.cat(mrope_parts, dim=1).to(self.device)
+-        if pixel_parts or embed_parts:
+-            # Image embeddings are scattered into the image-token positions in order,
+-            # so plain concatenation is the batched form of a single request -- whether
+-            # the rows come from the tower in the forward or were precomputed.
++        if pixel_parts or embed_parts or feat_parts or audio_embed_parts:
++            # Image/audio embeddings are scattered into their token positions in order.
+             batch.mm_token_type_ids = torch.cat(mm_type_parts)
+             if pixel_parts:
+                 batch.pixel_values = torch.cat(pixel_parts)
+                 batch.image_grid_thw = torch.cat(grid_parts)
+             if embed_parts:
+                 batch.image_embeds = torch.cat(embed_parts)
++            if deepstack_parts:
++                batch.deepstack_visual_embeds = [
++                    torch.cat([row[i] for row in deepstack_parts], dim=0)
++                    for i in range(len(deepstack_parts[0]))
++                ]
++            if feat_parts:
++                batch.input_features = torch.cat(feat_parts, dim=-1)
++                batch.audio_feature_lens = torch.cat(feat_len_parts, dim=0)
++            if audio_embed_parts:
++                batch.audio_embeds = torch.cat(audio_embed_parts, dim=0)
+ 
+         logits = self._forward(
+             batch,
+@@ -864,25 +919,46 @@ class SharedCacheSession:
+ 
+     def _plan_job(self, job: PrefillJob) -> PrefillPlan:
+         """Run the per-request work that cannot be done per chunk: the mRoPE layout
+-        (needs the whole sequence) and the vision tower (needs whole images)."""
++        (needs the whole sequence) and the vision/audio towers (need whole inputs)."""
+         ids = job.input_ids.to(dtype=torch.int32).flatten().cpu()
+-        if job.pixel_values is None:
++        if job.pixel_values is None and job.input_features is None:
+             return PrefillPlan(ids=ids)
+         types = job.mm_token_type_ids.flatten().to(dtype=torch.int64).cpu()
+-        rel_pos = self._mrope_rel(ids, types, job.image_grid_thw)
+-        visual = self.engine.model.model.visual
+-        embeds = visual.forward(
+-            job.pixel_values.to(self.device), job.image_grid_thw.to(self.device)
+-        )
+-        assert embeds.shape[0] == int((types == 1).sum()), (
+-            f"tower produced {embeds.shape[0]} embeddings for "
+-            f"{int((types == 1).sum())} image tokens"
+-        )
++        if job.pixel_values is not None:
++            rel_pos = self._mrope_rel(ids, types, job.image_grid_thw)
++            visual = self.engine.model.model.visual
++            vis_out = visual.forward(
++                job.pixel_values.to(self.device), job.image_grid_thw.to(self.device)
++            )
++            if isinstance(vis_out, tuple):
++                embeds, deepstack = vis_out
++            else:
++                embeds, deepstack = vis_out, None
++            assert embeds.shape[0] == int((types == 1).sum()), (
++                f"tower produced {embeds.shape[0]} embeddings for "
++                f"{int((types == 1).sum())} image tokens"
++            )
++        else:
++            embeds, deepstack = None, None
++            rel_pos = torch.arange(len(ids), dtype=torch.int64).view(1, -1).expand(3, -1)
++
++        audio_embeds = None
++        if job.input_features is not None:
++            audio_tower = self.engine.model.model.audio_tower
++            audio_embeds = audio_tower.forward(
++                job.input_features.to(self.device), job.audio_feature_lens.to(self.device)
++            )
++            assert audio_embeds.shape[0] == int((types == 3).sum()), (
++                f"audio_tower produced {audio_embeds.shape[0]} embeddings for "
++                f"{int((types == 3).sum())} audio tokens"
++            )
+         return PrefillPlan(
+             ids=ids,
+             types=types,
+             rel_pos=rel_pos,
+             embeds=embeds,
++            deepstack=deepstack,
++            audio_embeds=audio_embeds,
+             base_span=job.block.mrope_span,
+         )
+ 
+@@ -894,10 +970,10 @@ class SharedCacheSession:
+             # budget is honoured as given rather than silently overrun.
+             size = size // 64 * 64
+         total = int(job.input_ids.numel())
+-        if size >= total and job.pixel_values is None:
++        if size >= total and job.pixel_values is None and job.input_features is None:
+             return [job]
+         # A multimodal job is always planned, even unsplit: a batch cannot mix jobs
+-        # carrying pixels with jobs carrying tower output.
++        # carrying raw pixels/features with jobs carrying tower output.
+         plan = self._plan_job(job)
+         return [_chunk_job(job, plan, s, min(s + size, total)) for s in range(0, total, size)]
+ 
+@@ -935,17 +1011,23 @@ class SharedCacheSession:
+         mm_token_type_ids: Optional[torch.Tensor],
+         image_grid_thw: Optional[torch.Tensor],
+     ) -> torch.Tensor:
+-        """Zero-based interleaved-mRoPE positions ``[3, S]`` of the new tokens.
+-
+-        Kept on the CPU: the values feed both the query-rotation plan and the
+-        key-rotation positions, and the sequence is short.
+-        """
+-        from minisgl.models.qwen3_5_mrope import get_rope_index
+-
++        """Zero-based interleaved-mRoPE positions ``[3, S]`` of the new tokens."""
+         assert mm_token_type_ids is not None and image_grid_thw is not None
+         assert self._model_config is not None and self._model_config.is_multimodal, (
+             "multimodal prefill on a model without a vision config"
+         )
++        if self._model_config.audio_config is not None or bool((mm_token_type_ids == 3).any()):
++            from minisgl.models.qwen3_omni_moe import get_omni_rope_index
++
++            return get_omni_rope_index(
++                input_ids.cpu(),
++                mm_token_type_ids.cpu(),
++                self._model_config.vision_config.spatial_merge_size,
++                image_grid_thw.cpu(),
++                self._model_config.position_id_per_seconds,
++            )
++        from minisgl.models.qwen3_5_mrope import get_rope_index
++
+         return get_rope_index(
+             input_ids.cpu(),
+             mm_token_type_ids.cpu(),
+diff --git a/python/minisgl/utils/hf.py b/python/minisgl/utils/hf.py
+index 2f409a9..aeced95 100644
+--- a/python/minisgl/utils/hf.py
++++ b/python/minisgl/utils/hf.py
+@@ -91,9 +91,23 @@ def download_hf_weight(model_path: str) -> str:
+     if os.path.isdir(model_path):
+         return model_path
+     try:
++        allow_patterns = ["*.safetensors"]
++        # For Thinker-Talker models like Qwen3-Omni, skip pure talker/code2wav shards if indexed.
++        try:
++            idx_path = hf_hub_download(repo_id=model_path, filename="model.safetensors.index.json")
++            with open(idx_path, "r", encoding="utf-8") as f:
++                weight_map = json.load(f).get("weight_map", {})
++            if any(k.startswith(("talker.", "code2wav.")) for k in weight_map):
++                thinker_shards = sorted(
++                    {v for k, v in weight_map.items() if not k.startswith(("talker.", "code2wav."))}
++                )
++                if thinker_shards:
++                    allow_patterns = thinker_shards + ["model.safetensors.index.json"]
++        except Exception:
++            pass
+         return snapshot_download(
+             model_path,
+-            allow_patterns=["*.safetensors"],
++            allow_patterns=allow_patterns,
+             tqdm_class=DisabledTqdm,
+         )
+     except Exception as e:

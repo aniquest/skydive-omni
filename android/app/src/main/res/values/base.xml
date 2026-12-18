@@ -1,0 +1,12 @@
+<resources>
+  <style name="Dive" parent="android:style/Theme.Material.Light.NoActionBar">
+    <item name="android:fontFamily">sans</item>
+    <item name="android:colorAccent">#1269FD</item>
+    <item name="android:windowBackground">#F9FBFF</item>
+    <item name="android:windowLightNavigationBar">true</item>
+    <item name="android:navigationBarColor">@android:color/transparent</item>
+    <item name="android:statusBarColor">@android:color/transparent</item>
+    <item name="android:windowActionModeOverlay">true</item>
+  </style>
+  <string name="access_description">共享期间，Dive 读取屏幕控件，按 WebRTC 云端模型返回的动作点击、输入、滑动和切换应用。点击悬浮条或通知可停止。</string>
+</resources>
